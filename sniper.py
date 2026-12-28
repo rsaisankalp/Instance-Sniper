@@ -4,11 +4,13 @@ GitHub Actions logs on public repos are public, so never print IPs, OCIDs or ema
 """
 import base64
 import configparser
+import json
 import os
 import re
 import smtplib
 import sys
 import time
+import urllib.request
 from email.message import EmailMessage
 
 import oci
@@ -23,7 +25,9 @@ UBUNTU_VERSION = os.environ.get("UBUNTU_VERSION") or "24.04"
 NETWORK_ERRORS = (oci.exceptions.RequestException, oci.exceptions.ConnectTimeout)
 RUN_SECONDS = 13 * 60
 RETRY_SECONDS = 60
-REQUIRED = ["OCI_CONFIG", "OCI_PRIVATE_KEY", "SSH_PUBLIC_KEY", "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD"]
+REQUIRED = ["OCI_CONFIG", "OCI_PRIVATE_KEY", "SSH_PUBLIC_KEY"]
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 
 class SetupError(Exception):
@@ -152,23 +156,56 @@ def wait_for_ip(compute, network, compartment, instance_id):
 
 
 def send_email(subject, body):
-    address = os.environ["GMAIL_ADDRESS"].strip()
+    address = os.environ.get("GMAIL_ADDRESS", "").strip()
+    password = "".join(os.environ.get("GMAIL_APP_PASSWORD", "").split())
+    if not address or not password:
+        return False
     message = EmailMessage()
     message["From"] = message["To"] = address
     message["Subject"] = subject
     message.set_content(body)
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
         try:
-            smtp.login(address, "".join(os.environ["GMAIL_APP_PASSWORD"].split()))
+            smtp.login(address, password)
         except smtplib.SMTPAuthenticationError:
             raise SetupError("Gmail rejected the login. Check GMAIL_ADDRESS and GMAIL_APP_PASSWORD.") from None
         smtp.send_message(message)
+    return True
+
+
+def send_telegram(subject, body):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return False
+    data = json.dumps({"chat_id": TELEGRAM_CHAT_ID, "text": f"{subject}\n\n{body}"}).encode()
+    request = urllib.request.Request(
+        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+        data=data,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            response.read()
+        return True
+    except Exception:
+        log("Telegram notification failed (continuing).")
+        return False
+
+
+def notify(subject, body):
+    sent = False
+    if send_email(subject, body):
+        sent = True
+    if send_telegram(subject, body):
+        sent = True
+    if not sent:
+        log("No notification channel configured (email/Telegram) - see the Oracle console for details.")
+    return sent
 
 
 def report(compute, network, compartment, region, instance):
     ip = wait_for_ip(compute, network, compartment, instance.id)
     connect = f"ssh ubuntu@{ip}" if ip else "IP not ready yet: find it in the Oracle console."
-    send_email(
+    notify(
         "Your Oracle ARM instance is ready",
         f"Name:      {instance.display_name}\n"
         f"Shape:     {SHAPE}, {OCPUS:g} OCPU, {MEMORY_GB:g} GB RAM\n"
@@ -194,8 +231,8 @@ def run(test_only):
     log("Oracle login, network and image: OK")
 
     if test_only:
-        send_email("Instance Sniper test", "Setup works. You can now enable the sniper.\n")
-        log("Test email sent. Nothing was launched.")
+        sent = notify("Instance Sniper test", "Setup works. You can now enable the sniper.\n")
+        log("Test notification sent. Nothing was launched." if sent else "Test OK. Nothing was launched.")
         return
 
     deadline = time.monotonic() + RUN_SECONDS
@@ -207,7 +244,7 @@ def run(test_only):
             instance = None
         if instance:
             set_output("stop", "true")
-            log("Instance created. Sending the details by email.")
+            log("Instance created. Sending the details.")
             report(compute, network, compartment, config["region"], instance)
             return
         if time.monotonic() + RETRY_SECONDS > deadline:
