@@ -5,7 +5,7 @@ on:
   schedule:
     # Try around the clock: Oracle capacity can free up at any hour.
     # Minutes are offset from the hour because GitHub delays jobs at busy times.
-    - cron: "7,22,37,52 * * * *"
+    - cron: "6,21,36,51 * * * *"
 
 permissions:
   contents: read
